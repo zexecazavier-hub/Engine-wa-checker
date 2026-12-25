@@ -33,6 +33,7 @@ let senderPhone = null;
 let pairingBusy = false;
 let starting = false;
 let generation = 0;
+let socketReadyPromise = null;
 
 const sleep = ms =>
   new Promise(resolve => setTimeout(resolve, ms));
@@ -51,57 +52,51 @@ function cleanPhone(value) {
   return String(value || "").replace(/\D/g, "");
 }
 
+function maskPhone(phone) {
+  if (!phone || phone.length < 6) return "hidden";
+  return phone.slice(0, 4) + "****" + phone.slice(-3);
+}
+
 function disconnectDetails(error) {
-  const status = error?.output?.statusCode;
   return {
-    statusCode: status || null,
+    statusCode: error?.output?.statusCode || null,
     message: error?.message || "Connection closed",
     data: error?.data || null
   };
 }
 
-async function waitForSocketOpen(wa, timeout = 25000) {
-  const startedAt = Date.now();
+function waitWithTimeout(promise, timeoutMs, message) {
+  let timer;
 
-  while (Date.now() - startedAt < timeout) {
-    if (sock !== wa) {
-      throw new Error("Socket diganti sebelum koneksi siap");
-    }
-
-    if (connection === "close" || connection === "disconnected") {
-      throw new Error(lastDisconnect || "Koneksi WhatsApp terputus");
-    }
-
-    // Tunggu WebSocket benar-benar terbuka.
-    if (wa.ws && wa.ws.readyState === 1) {
-      await sleep(1500);
-
-      if (sock === wa && wa.ws.readyState === 1) {
-        return true;
-      }
-    }
-
-    await sleep(300);
-  }
-
-  throw new Error(
-    lastDisconnect || "Timeout menunggu WebSocket WhatsApp terbuka"
-  );
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(message)),
+        timeoutMs
+      );
+    })
+  ]).finally(() => clearTimeout(timer));
 }
 
 async function closeCurrentSocket() {
   const old = sock;
+
   sock = null;
   generation++;
+  socketReadyPromise = null;
 
   if (old) {
     try {
-      old.end(new Error("Socket ditutup oleh owner"));
+      old.end(new Error("Socket replaced by owner"));
     } catch (error) {
-      logger.warn({ error }, "Gagal menutup socket lama");
+      logger.warn(
+        { message: error?.message },
+        "Could not close previous socket"
+      );
     }
 
-    await sleep(1200);
+    await sleep(800);
   }
 
   connection = "disconnected";
@@ -115,11 +110,14 @@ async function startSocket() {
   if (starting) {
     for (let i = 0; i < 100; i++) {
       await sleep(200);
+
       if (sock) return sock;
       if (!starting) break;
     }
+
     if (sock) return sock;
-    throw new Error("Socket masih dalam proses start");
+
+    throw new Error("Socket startup is already in progress");
   }
 
   starting = true;
@@ -131,7 +129,17 @@ async function startSocket() {
     const { state, saveCreds } =
       await useMultiFileAuthState(AUTH_DIR);
 
-    const { version } = await fetchLatestBaileysVersion();
+    const { version } =
+      await fetchLatestBaileysVersion();
+
+    let readyResolve;
+    let readyReject;
+    let readySettled = false;
+
+    socketReadyPromise = new Promise((resolve, reject) => {
+      readyResolve = resolve;
+      readyReject = reject;
+    });
 
     const wa = makeWASocket({
       version,
@@ -153,25 +161,50 @@ async function startSocket() {
     wa.ev.on("creds.update", saveCreds);
 
     wa.ev.on("connection.update", update => {
-      if (sock !== wa || generation !== myGeneration) return;
+      if (
+        sock !== wa ||
+        generation !== myGeneration
+      ) return;
 
-      const { connection: stateName, lastDisconnect: disc, qr } = update;
+      const {
+        connection: stateName,
+        lastDisconnect: disc,
+        qr
+      } = update;
 
       if (qr) {
         qrText = qr;
-        logger.info("WhatsApp QR tersedia");
+        logger.info("WhatsApp emitted QR event");
       }
 
       if (stateName) {
         connection = stateName;
-        logger.info({ stateName }, "Status koneksi WhatsApp berubah");
+
+        logger.info(
+          { stateName },
+          "WhatsApp connection state changed"
+        );
+      }
+
+      // Baileys readiness uses connection.update.
+      // Do not depend on wa.ws.readyState.
+      if (
+        !readySettled &&
+        (stateName === "connecting" || Boolean(qr))
+      ) {
+        readySettled = true;
+        readyResolve(true);
       }
 
       if (disc?.error) {
         const details = disconnectDetails(disc.error);
+
         lastDisconnect = JSON.stringify(details);
 
-        logger.error(details, "WhatsApp disconnect detail");
+        logger.error(
+          details,
+          "WhatsApp disconnect detail"
+        );
       }
 
       if (stateName === "open") {
@@ -179,11 +212,13 @@ async function startSocket() {
         pairingCode = null;
         qrText = null;
         lastDisconnect = null;
-        logger.info("WhatsApp berhasil terhubung");
+
+        logger.info("WhatsApp connected successfully");
       }
 
       if (stateName === "close") {
-        const status = disc?.error?.output?.statusCode;
+        const status =
+          disc?.error?.output?.statusCode;
 
         connection =
           status === DisconnectReason.loggedOut
@@ -192,23 +227,49 @@ async function startSocket() {
 
         pairingCode = null;
         qrText = null;
+
+        if (!readySettled) {
+          readySettled = true;
+
+          readyReject(
+            new Error(
+              lastDisconnect ||
+              "WhatsApp closed before pairing became ready"
+            )
+          );
+        }
+
         sock = null;
 
-        logger.error({
-          statusCode: status || null,
-          lastDisconnect
-        }, "Socket WhatsApp ditutup");
+        logger.error(
+          {
+            statusCode: status || null,
+            lastDisconnect
+          },
+          "WhatsApp socket closed"
+        );
       }
     });
 
     return wa;
+
   } catch (error) {
     sock = null;
     connection = "error";
-    lastDisconnect = error?.message || String(error);
 
-    logger.error({ error }, "Gagal memulai socket WhatsApp");
+    lastDisconnect =
+      error?.message || String(error);
+
+    logger.error(
+      {
+        message: lastDisconnect,
+        stack: error?.stack
+      },
+      "Could not start WhatsApp socket"
+    );
+
     throw error;
+
   } finally {
     starting = false;
   }
@@ -229,7 +290,9 @@ app.get("/status", authorized, (_req, res) => {
     hasSocket: Boolean(sock),
     hasQr: Boolean(qrText),
     hasPairingCode: Boolean(pairingCode),
-    senderPhone,
+    senderPhone: senderPhone
+      ? maskPhone(senderPhone)
+      : null,
     lastDisconnect
   });
 });
@@ -249,7 +312,8 @@ app.post("/pairing-code", authorized, async (req, res) => {
   if (phone.length < 8 || phone.length > 15) {
     return res.status(400).json({
       ok: false,
-      error: "Nomor tidak valid. Gunakan format internasional, contoh 6281234567890"
+      error:
+        "Nomor tidak valid. Gunakan format internasional tanpa tanda +, contoh 6281234567890"
     });
   }
 
@@ -257,18 +321,22 @@ app.post("/pairing-code", authorized, async (req, res) => {
   let wa = null;
 
   try {
-    logger.info({ phone }, "Permintaan pairing baru");
+    logger.info(
+      { phone: maskPhone(phone) },
+      "New owner pairing request"
+    );
 
-    // Tutup socket lama terlebih dahulu.
+    // Start each retry with a fresh auth state.
     await closeCurrentSocket();
 
-    // Bersihkan sesi pairing lama sebelum membuat sesi baru.
     fs.rmSync(AUTH_DIR, {
       recursive: true,
       force: true
     });
 
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    fs.mkdirSync(AUTH_DIR, {
+      recursive: true
+    });
 
     senderPhone = phone;
     lastDisconnect = null;
@@ -276,11 +344,18 @@ app.post("/pairing-code", authorized, async (req, res) => {
 
     wa = await startSocket();
 
-    // Jangan meminta kode sebelum WebSocket benar-benar terbuka.
-    await waitForSocketOpen(wa, 25000);
+    // Wait for Baileys connection.update event.
+    await waitWithTimeout(
+      socketReadyPromise,
+      35000,
+      "Timeout menunggu event connecting/QR dari WhatsApp"
+    );
 
     if (sock !== wa) {
-      throw new Error("Socket berubah sebelum kode diminta");
+      throw new Error(
+        lastDisconnect ||
+        "WhatsApp socket closed before pairing request"
+      );
     }
 
     if (connection === "connected") {
@@ -290,20 +365,33 @@ app.post("/pairing-code", authorized, async (req, res) => {
       });
     }
 
-    const code = await wa.requestPairingCode(phone);
+    const code = await waitWithTimeout(
+      wa.requestPairingCode(phone),
+      45000,
+      "Timeout saat WhatsApp memproses pairing code"
+    );
 
-    if (sock !== wa || connection === "close") {
+    if (
+      !code ||
+      sock !== wa ||
+      connection === "disconnected" ||
+      connection === "logged_out"
+    ) {
       throw new Error(
-        lastDisconnect || "Koneksi terputus saat meminta kode"
+        lastDisconnect ||
+        "WhatsApp disconnected while generating pairing code"
       );
     }
 
     pairingCode = code;
 
-    logger.info({
-      phone,
-      codeGenerated: true
-    }, "Pairing code berhasil dibuat");
+    logger.info(
+      {
+        phone: maskPhone(phone),
+        codeGenerated: true
+      },
+      "Pairing code generated"
+    );
 
     return res.json({
       ok: true,
@@ -312,16 +400,21 @@ app.post("/pairing-code", authorized, async (req, res) => {
     });
 
   } catch (error) {
-    lastDisconnect = error?.message || String(error);
+    lastDisconnect =
+      error?.message || String(error);
 
-    logger.error({
-      phone,
-      error: lastDisconnect,
-      stack: error?.stack
-    }, "PAIRING REQUEST FAILED");
+    logger.error(
+      {
+        phone: maskPhone(phone),
+        error: lastDisconnect,
+        stack: error?.stack
+      },
+      "PAIRING REQUEST FAILED"
+    );
 
     if (wa && sock === wa) {
       sock = null;
+
       try {
         wa.end(new Error("Pairing request failed"));
       } catch {}
@@ -352,7 +445,12 @@ app.get("/qr", authorized, async (_req, res) => {
 
   try {
     const qr = await QRCode.toDataURL(qrText);
-    return res.json({ ok: true, qr });
+
+    return res.json({
+      ok: true,
+      qr
+    });
+
   } catch (error) {
     return res.status(500).json({
       ok: false,
@@ -380,7 +478,10 @@ app.post("/logout", authorized, async (_req, res) => {
       try {
         await old.logout();
       } catch (error) {
-        logger.warn({ error }, "Logout WhatsApp gagal");
+        logger.warn(
+          { message: error?.message },
+          "WhatsApp logout returned an error"
+        );
       }
     }
 
@@ -390,6 +491,8 @@ app.post("/logout", authorized, async (_req, res) => {
     });
 
     senderPhone = null;
+    pairingCode = null;
+    qrText = null;
     lastDisconnect = null;
     connection = "logged_out";
 
@@ -403,6 +506,7 @@ app.post("/logout", authorized, async (_req, res) => {
       ok: false,
       error: error?.message || String(error)
     });
+
   } finally {
     pairingBusy = false;
   }
