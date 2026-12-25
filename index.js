@@ -16,7 +16,7 @@ app.use(express.json({ limit: "1mb" }));
 const PORT = Number(process.env.PORT || 3000);
 const AUTH_DIR = process.env.AUTH_DIR || "/data/auth";
 const ENGINE_KEY = process.env.ENGINE_KEY;
-const OWNER_WA_NUMBER = (process.env.OWNER_WA_NUMBER || "").replace(/\D/g, "");
+const OWNER_WA_NUMBER = String(process.env.OWNER_WA_NUMBER || "").replace(/\D/g, "");
 const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 
 let sock = null;
@@ -24,9 +24,13 @@ let connection = "disconnected";
 let lastDisconnect = null;
 let qrText = null;
 let pairingCode = null;
+let senderPhone = null;
 let starting = false;
 let pairingBusy = false;
 let reconnectTimer = null;
+
+const intentionallyClosed = new WeakSet();
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function authorized(req, res, next) {
   if (!ENGINE_KEY || req.get("x-engine-key") !== ENGINE_KEY) {
@@ -39,15 +43,24 @@ function cleanPhone(value) {
   return String(value || "").replace(/\D/g, "");
 }
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+function clearReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
 
 async function startSocket() {
-  if (starting) {
-    for (let i = 0; i < 50 && starting; i++) await sleep(200);
-    return;
-  }
+  if (sock) return sock;
 
-  if (sock) return;
+  if (starting) {
+    for (let i = 0; i < 100 && starting; i++) {
+      await sleep(200);
+      if (sock) return sock;
+    }
+    if (starting) throw new Error("Socket masih dalam proses start");
+    if (sock) return sock;
+  }
 
   starting = true;
 
@@ -56,8 +69,6 @@ async function startSocket() {
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version } = await fetchLatestBaileysVersion();
-
-    logger.info({ version }, "Starting WhatsApp socket");
 
     const wa = makeWASocket({
       version,
@@ -74,17 +85,21 @@ async function startSocket() {
 
     sock = wa;
     connection = "connecting";
+
     wa.ev.on("creds.update", saveCreds);
 
-    wa.ev.on("connection.update", (update) => {
+    wa.ev.on("connection.update", update => {
       const { connection: stateName, lastDisconnect: disc, qr } = update;
+      const isCurrent = sock === wa;
 
-      if (qr) {
+      if (qr && isCurrent) {
         qrText = qr;
         pairingCode = null;
       }
 
-      if (stateName) connection = stateName;
+      if (stateName && isCurrent) {
+        connection = stateName;
+      }
 
       if (disc) {
         const err = disc.error;
@@ -92,15 +107,18 @@ async function startSocket() {
 
         lastDisconnect = `${status || "unknown"}: ${err?.message || "Connection closed"}`;
 
-        logger.error({
+        logger.warn({
           statusCode: status,
-          message: err?.message,
-          data: err?.data
-        }, "WhatsApp connection closed");
+          message: err?.message
+        }, "WhatsApp connection update");
       }
 
       if (stateName === "close") {
-        if (sock === wa) sock = null;
+        const wasIntentionallyClosed = intentionallyClosed.has(wa);
+
+        if (isCurrent) sock = null;
+
+        if (wasIntentionallyClosed || !isCurrent) return;
 
         qrText = null;
         pairingCode = null;
@@ -116,28 +134,64 @@ async function startSocket() {
           if (!reconnectTimer) {
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
-              startSocket().catch(err => logger.error(err));
+
+              if (!sock && !pairingBusy) {
+                startSocket().catch(err => {
+                  lastDisconnect = err?.message || String(err);
+                  logger.error({ err }, "Automatic reconnect failed");
+                });
+              }
             }, 5000);
           }
         }
       }
 
-      if (stateName === "open") {
+      if (stateName === "open" && isCurrent) {
         connection = "connected";
         qrText = null;
         pairingCode = null;
         lastDisconnect = null;
-        logger.info("WhatsApp connected successfully");
+
+        logger.info({ phone: senderPhone }, "WhatsApp connected");
       }
     });
+
+    return wa;
+
   } catch (err) {
     sock = null;
     connection = "error";
     lastDisconnect = err?.message || String(err);
+
     logger.error({ err }, "Socket startup failed");
+    throw err;
+
   } finally {
     starting = false;
   }
+}
+
+async function closeCurrentSocket() {
+  clearReconnect();
+
+  const old = sock;
+  sock = null;
+
+  if (old) {
+    intentionallyClosed.add(old);
+
+    try {
+      old.end(new Error("Sender replaced by owner"));
+    } catch (err) {
+      logger.warn({ err }, "Error while closing old socket");
+    }
+
+    await sleep(800);
+  }
+
+  qrText = null;
+  pairingCode = null;
+  connection = "logged_out";
 }
 
 app.get("/health", (_req, res) => {
@@ -155,6 +209,7 @@ app.get("/status", authorized, (_req, res) => {
     hasSocket: Boolean(sock),
     hasQr: Boolean(qrText),
     hasPairingCode: Boolean(pairingCode),
+    senderPhone,
     lastDisconnect
   });
 });
@@ -169,13 +224,6 @@ app.post("/pairing-code", authorized, async (req, res) => {
     });
   }
 
-  if (connection === "connected") {
-    return res.status(409).json({
-      ok: false,
-      error: "WhatsApp sudah terhubung"
-    });
-  }
-
   if (pairingBusy) {
     return res.status(409).json({
       ok: false,
@@ -184,31 +232,32 @@ app.post("/pairing-code", authorized, async (req, res) => {
   }
 
   pairingBusy = true;
+  let newSocket = null;
 
   try {
-    if (!sock) {
-      await startSocket();
-    }
+    await closeCurrentSocket();
 
-    if (!sock) {
-      return res.status(503).json({
-        ok: false,
-        error: "Socket gagal dibuat",
-        detail: lastDisconnect
-      });
-    }
+    // Reset sesi, bukan volume Railway.
+    fs.rmSync(AUTH_DIR, {
+      recursive: true,
+      force: true
+    });
 
-    const activeSocket = sock;
+    fs.mkdirSync(AUTH_DIR, {
+      recursive: true
+    });
 
-    // Tunggu koneksi awal Baileys sebelum meminta pairing code.
+    senderPhone = phone;
+    lastDisconnect = null;
+
+    newSocket = await startSocket();
+
     await sleep(3500);
 
-    if (!sock || sock !== activeSocket) {
-      return res.status(503).json({
-        ok: false,
-        error: "Socket terputus sebelum pairing",
-        detail: lastDisconnect
-      });
+    if (sock !== newSocket) {
+      throw new Error(
+        lastDisconnect || "Socket terputus sebelum pairing code dibuat"
+      );
     }
 
     if (connection === "connected") {
@@ -218,11 +267,11 @@ app.post("/pairing-code", authorized, async (req, res) => {
       });
     }
 
-    const code = await activeSocket.requestPairingCode(phone);
+    const code = await newSocket.requestPairingCode(phone);
 
     pairingCode = code;
 
-    logger.info("WhatsApp pairing code generated");
+    logger.info({ phone }, "Pairing code generated");
 
     return res.json({
       ok: true,
@@ -233,12 +282,29 @@ app.post("/pairing-code", authorized, async (req, res) => {
   } catch (err) {
     lastDisconnect = err?.message || String(err);
 
-    logger.error({ err }, "Pairing code request failed");
+    logger.error({ err, phone }, "Pairing code request failed");
+
+    if (newSocket && sock === newSocket) {
+      intentionallyClosed.add(newSocket);
+      sock = null;
+
+      try {
+        newSocket.end(
+          new Error("Pairing failed; ready for owner retry")
+        );
+      } catch {}
+    }
+
+    qrText = null;
+    pairingCode = null;
+    connection = "logged_out";
+
+    clearReconnect();
 
     return res.status(500).json({
       ok: false,
       error: "Gagal meminta pairing code",
-      detail: err?.message || String(err)
+      detail: lastDisconnect
     });
 
   } finally {
@@ -254,37 +320,43 @@ app.get("/qr", authorized, async (_req, res) => {
     });
   }
 
-  const dataUrl = await QRCode.toDataURL(qrText);
+  try {
+    const dataUrl = await QRCode.toDataURL(qrText);
 
-  res.json({
-    ok: true,
-    qr: dataUrl
-  });
+    return res.json({
+      ok: true,
+      qr: dataUrl
+    });
+
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || String(err)
+    });
+  }
 });
 
 app.post("/logout", authorized, async (_req, res) => {
+  if (pairingBusy) {
+    return res.status(409).json({
+      ok: false,
+      error: "Pairing sedang diproses"
+    });
+  }
+
+  pairingBusy = true;
+
   try {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-
-    const oldSocket = sock;
-    sock = null;
-
-    if (oldSocket) {
-      await oldSocket.logout();
-    }
+    await closeCurrentSocket();
 
     fs.rmSync(AUTH_DIR, {
       recursive: true,
       force: true
     });
 
-    connection = "logged_out";
-    qrText = null;
-    pairingCode = null;
+    senderPhone = null;
     lastDisconnect = null;
+    connection = "logged_out";
 
     return res.json({
       ok: true,
@@ -296,6 +368,9 @@ app.post("/logout", authorized, async (_req, res) => {
       ok: false,
       error: err?.message || String(err)
     });
+
+  } finally {
+    pairingBusy = false;
   }
 });
 
