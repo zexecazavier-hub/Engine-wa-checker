@@ -39,10 +39,7 @@ const sleep = ms =>
   new Promise(resolve => setTimeout(resolve, ms));
 
 function authorized(req, res, next) {
-  if (
-    !ENGINE_KEY ||
-    req.get("x-engine-key") !== ENGINE_KEY
-  ) {
+  if (!ENGINE_KEY || req.get("x-engine-key") !== ENGINE_KEY) {
     return res.status(401).json({
       ok: false,
       error: "Unauthorized"
@@ -63,11 +60,13 @@ function clearReconnect() {
   }
 }
 
-async function waitForPairingWindow(
-  wa,
-  timeoutMs = 8000
-) {
+/*
+ * FIX PAIRING:
+ * Tidak memakai wa.ws.readyState sebagai indikator kesiapan.
+ */
+async function waitForPairingWindow(wa, timeoutMs = 20000) {
   const startedAt = Date.now();
+  const minimumWaitMs = 3500;
 
   while (Date.now() - startedAt < timeoutMs) {
     if (sock !== wa) {
@@ -76,43 +75,27 @@ async function waitForPairingWindow(
       );
     }
 
-    const state = wa.ws?.readyState;
-
-    if (state === 0 || state === 1) {
-      await sleep(1800);
-
-      if (sock !== wa) {
-        throw new Error(
-          "Socket berubah sebelum pairing code diminta"
-        );
-      }
-
-      const afterWait = wa.ws?.readyState;
-
-      if (afterWait === 0 || afterWait === 1) {
-        return;
-      }
-
-      if (afterWait === 2 || afterWait === 3) {
-        throw new Error(
-          lastDisconnect ||
-          "Connection Closed sebelum pairing"
-        );
-      }
-    }
-
-    if (state === 2 || state === 3) {
+    if (
+      connection === "close" ||
+      connection === "disconnected" ||
+      connection === "logged_out" ||
+      connection === "error"
+    ) {
       throw new Error(
-        lastDisconnect ||
-        "Connection Closed sebelum pairing"
+        lastDisconnect || "Connection Closed sebelum pairing"
       );
     }
 
-    await sleep(200);
+    if (Date.now() - startedAt >= minimumWaitMs) {
+      return;
+    }
+
+    await sleep(250);
   }
 
   throw new Error(
-    "Timeout menunggu socket WhatsApp siap untuk pairing"
+    lastDisconnect ||
+    "Timeout menunggu koneksi WhatsApp untuk pairing"
   );
 }
 
@@ -383,7 +366,7 @@ app.post(
 
       await waitForPairingWindow(
         newSocket,
-        12000
+        20000
       );
 
       if (sock !== newSocket) {
